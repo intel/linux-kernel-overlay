@@ -203,7 +203,7 @@ Then build:
 
 # Build Debian packages in container
 ./docker-build.sh deb              # Full build (kernel + tools)
-./docker-build.sh deb-minimal      # Minimal build (kernel only, faster)
+./docker-build.sh deb-minimal      # Minimal build (kernel + headers + kbuild, no other tools; faster)
 
 # Build RPM packages in container (experimental; auto-prepares sources, standard + RT)
 ./docker-build.sh rpm
