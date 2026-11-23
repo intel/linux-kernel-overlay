@@ -11,9 +11,9 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  deb              Build Debian packages (full: kernel + tools, all flavours; also source + combined .changes)"
-	@echo "  deb-minimal      Build Debian packages (minimal: kernel image, no tools/headers; also source + combined .changes)"
+	@echo "  deb-minimal      Build Debian packages (minimal: kernel image + headers + kbuild, no other tools; no source package)"
 	@echo "  deb-nonrt        Build non-RT flavour only (full: kernel + tools; also source + combined .changes)"
-	@echo "  deb-rt           Build RT flavour only (minimal: kernel image, no tools/headers; also source + combined .changes)"
+	@echo "  deb-rt           Build RT flavour only (minimal: kernel image + headers + kbuild, no other tools; no source package)"
 	@echo "  deb-source       Build source package (.dsc + tarball) for 'apt source'"
 	@echo "  rpm              Build RPM packages (standard kernel)"
 	@echo "  rpm-rt           Build RPM packages (RT kernel)"
@@ -31,9 +31,9 @@ help:
 	@echo "  deb-setup        Setup Debian build (first-time only)"
 	@echo "  deb-config       Override source name / version / kernel release (after deb-setup)"
 	@echo "  deb-modules      Build Debian kernel module packages"
-	@echo "  deb-minimal      Build kernel image + source, no tools/headers (fast)"
+	@echo "  deb-minimal      Build kernel image + headers + kbuild, no other tools, no source package (fast)"
 	@echo "  deb-nonrt        Build only the non-RT (amd64) flavour, full tools"
-	@echo "  deb-rt           Build only the RT (rt-amd64) flavour, image + source (no headers)"
+	@echo "  deb-rt           Build only the RT (rt-amd64) flavour, image + headers + kbuild, no other tools, no source package"
 	@echo "  deb-source       Build .dsc + source tarball for 'apt source' consumption"
 	@echo "  sync-configs     Append unlisted intel/config/amd64/intel/*.cfg to amd64/defines.toml"
 	@echo ""
@@ -45,7 +45,7 @@ help:
 	@echo ""
 	@echo "Examples:"
 	@echo "  make deb                    # Build all Debian packages (kernel + tools)"
-	@echo "  make deb-minimal            # Build kernel image only (faster)"
+	@echo "  make deb-minimal            # Build kernel image + headers + kbuild (faster)"
 	@echo "  make deb-setup BASE_CONFIG=noble    # Use the noble base config instead of the default (debian/config/config)"
 	@echo "  make deb-config SOURCENAME=linux-intel-6.18 PKGVERSION=6.18.0-mainline+linux+260623t022223z KERNELRELEASE=-intel"
 	@echo "  make deb-nonrt              # Build only the non-RT flavour (after deb-config)"
@@ -77,16 +77,17 @@ JOBS ?= $(shell nproc)
 # so no separate source pass / mergechanges is needed. Requires the build
 # tree be '3.0 (native)' (forced in the deb target); see the deb recipe.
 DEB_BUILD_FLAGS ?= -F -uc -us -d -j$(JOBS)
-# Minimal build (-G = source,any): builds the source package AND the
-# arch-dependent binaries (kernel image) in one run, emitting a single
-# combined <src>_<ver>_<arch>.changes (Architecture: source amd64). Unlike
-# -F it omits arch:all packages (linux-doc, linux-source); the notools
-# profile drops the tool packages and the noheaders profile drops the
-# linux-headers packages (they'd be uninstallable anyway without
-# linux-kbuild and the arch:all headers-common). Source inclusion needs
-# the build tree be '3.0 (native)' (forced in the deb-minimal recipe), same
-# as the deb target.
-DEB_BUILD_FLAGS_MINIMAL ?= -G -uc -us -d -j$(JOBS)
+# Minimal build (-b = any,all): binary packages only, no source package
+# (.dsc + tarball); use 'make deb-source' for that. arch:all is needed
+# because linux-headers-*-common is arch:all. The trimming is done with
+# build profiles in the deb-minimal recipe: pkg.linux.mintools drops every
+# tool package except linux-kbuild (which the linux-headers packages depend
+# on), nodoc drops linux-doc, and pkg.linux.minimal (local profile) drops
+# the remaining packages arch:all would add: linux-source-*, linux-libc-dev
+# and the linux-headers-<flavour> metapackages (see debian/templates/
+# {sourcebin,sourcebin.meta,libc-dev,headers.meta}.control.in).
+DEB_BUILD_FLAGS_MINIMAL ?= -b -uc -us -d -j$(JOBS)
+DEB_BUILD_PROFILES_MINIMAL ?= pkg.linux.mintools nodoc pkg.linux.minimal
 # Source-only build (-S): produces the .dsc + source tarball consumed by
 # 'apt source'. No -j (no compilation); -d skips the build-dep check as above.
 DEB_BUILD_FLAGS_SOURCE ?= -S -uc -us -d
@@ -149,30 +150,24 @@ deb-minimal:
 		exit 1; \
 	fi
 	@echo "======================================================================"
-	@echo "Building Debian packages (minimal: kernel image + source, no tools or headers)..."
+	@echo "Building Debian packages (minimal: kernel image + headers + kbuild, no tools, no source package)..."
 	@echo "======================================================================"
 	@echo "This build will skip:"
-	@echo "  - linux-headers packages (use 'make deb' for headers / DKMS)"
-	@echo "  - linux-kbuild packages (kernel build tools)"
 	@echo "  - linux-perf packages (perf profiling tools)"
 	@echo "  - linux-cpupower packages (CPU frequency tools)"
-	@echo "  - other kernel tools"
-	@echo "  - arch:all packages (linux-doc, linux-source)"
+	@echo "  - other kernel tools (bpftool, usbip, rtla, ...)"
+	@echo "  - linux-doc, linux-source, linux-libc-dev, linux-headers-<flavour> metapackages"
+	@echo "  - source package (.dsc + tarball; use 'make deb-source')"
+	@echo "Still built: linux-headers-*-common, linux-headers-*-<flavour>, linux-kbuild-*"
 	@echo ""
-	@# Force '3.0 (native)' in the build tree (never the tracked file) so the
-	@# source portion of the -G build ships the whole patched tree as one
-	@# tarball instead of aborting on unrepresented upstream changes; same
-	@# rationale as the deb / deb-source recipes.
-	@echo '3.0 (native)' > $(BUILD_DIR)/debian/source/format
-	@echo "  Source format (build tree): $$(cat $(BUILD_DIR)/debian/source/format)"
-	cd $(BUILD_DIR) && XZ_OPT='$(XZ_OPT)' DEB_BUILD_PROFILES="$(DEB_BUILD_PROFILES) pkg.linux.notools pkg.linux.noheaders" dpkg-buildpackage $(DEB_BUILD_FLAGS_MINIMAL)
-	@# Move all packages and source files to packages/deb/ directory (including .ddeb debug packages)
+	cd $(BUILD_DIR) && DEB_BUILD_PROFILES="$(DEB_BUILD_PROFILES) $(DEB_BUILD_PROFILES_MINIMAL)" dpkg-buildpackage $(DEB_BUILD_FLAGS_MINIMAL)
+	@# Move all packages to packages/deb/ directory (including .ddeb debug packages)
 	@mkdir -p $(BUILD_PACKAGES_DEB_DIR)
 	@echo "Moving packages to $(BUILD_PACKAGES_DEB_DIR)..."
 	@find $(CURDIR)/build -maxdepth 1 \( -name "*.deb" -o -name "*.ddeb" \) -exec mv -f {} $(BUILD_PACKAGES_DEB_DIR)/ \; 2>/dev/null || true
 	@mv -f $(CURDIR)/build/*.dsc $(CURDIR)/build/*.tar.* $(CURDIR)/build/*.changes $(CURDIR)/build/*.buildinfo $(BUILD_PACKAGES_DEB_DIR)/ 2>/dev/null || true
 	@echo ""
-	@echo "Debian packages (minimal) built successfully (binaries + source in one combined .changes)!"
+	@echo "Debian packages (minimal) built successfully (binaries only, no source package)!"
 	@echo "Packages are in: $(BUILD_PACKAGES_DEB_DIR)"
 	@$(MAKE) verify-deb-packages
 
@@ -462,7 +457,7 @@ deb-config:
 # debian/control, then run the normal build:
 #
 #   deb-nonrt -> keep 'amd64',    then 'make deb'          (full: + tools + source)
-#   deb-rt    -> keep 'rt-amd64', then 'make deb-minimal'  (image + source, no tools/headers)
+#   deb-rt    -> keep 'rt-amd64', then 'make deb-minimal'  (image + headers + kbuild, no other tools, no source)
 #
 # Like deb-config, this only patches the git-ignored build tree and
 # never touches tracked files. Run AFTER deb-setup (and deb-config, if
