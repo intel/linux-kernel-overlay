@@ -1,0 +1,65 @@
+From 7013f061af3c881726586b679692329655b5458e Mon Sep 17 00:00:00 2001
+From: Ravindra <ravindra@intel.com>
+Date: Thu, 19 Nov 2026 09:37:04 +0530
+Subject: [PATCH 1/2] Bluetooth: btintel_pcie: Use blocking reset for FLR
+
+Several paths request an FLR asynchronously, including S3/S4 resume, resume recovery, HCI reset, and hardware-error recovery. A queued reset may run before the PM callback releases the PCI device lock, causing pci_try_reset_function() to return -EAGAIN without attempting the FLR.
+
+Use pci_reset_function() so reset work waits for the device lock and performs the FLR once the PM callback releases it. If the reset fails, clear the recovery in-progress flag so a later reset request can try again.
+
+Fixes: 9c36951474d8 ("Bluetooth: btintel_pcie: Refactor FLR to use device_reprobe()")
+
+Link: https://lore.kernel.org/all/20261015080430.3336201-1-ravindra@intel.com/
+
+Signed-off-by: Ravindra <ravindra@intel.com>
+Signed-off-by: Saranya Gopal <saranya.gopal@intel.com>
+---
+ drivers/bluetooth/btintel_pcie.c | 17 +++++++----------
+ 1 file changed, 7 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/bluetooth/btintel_pcie.c b/drivers/bluetooth/btintel_pcie.c
+index 85141532de60..55a40dcf0d9b 100644
+--- a/drivers/bluetooth/btintel_pcie.c
++++ b/drivers/bluetooth/btintel_pcie.c
+@@ -3055,13 +3055,10 @@ static int btintel_pcie_perform_flr(struct btintel_pcie_data *data)
+ 	struct pci_dev *pdev = data->pdev;
+ 	int err;
+ 
+-	/* pci_try_reset_function() avoids the device_lock ABBA against
+-	 * btintel_pcie_remove(): .remove() runs with device_lock held and
+-	 * then waits for this work via disable_work_sync(); the blocking
+-	 * pci_reset_function() would deadlock by trying to re-acquire
+-	 * device_lock here.
++	/* Reset work runs asynchronously, so it can wait for the device lock
++	 * held by a PM callback to be released.
+ 	 */
+-	err = pci_try_reset_function(pdev);
++	err = pci_reset_function(pdev);
+ 	if (err) {
+ 		BT_ERR("Failed resetting the pcie device (%d)", err);
+ 		return err;
+@@ -3127,6 +3124,7 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
+ 		enable_work(&data->hwexp_work);
+ 		enable_work(&data->fwtrigger_work);
+ 		enable_work(&data->mbox_work);
++		clear_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags);
+ 	}
+ 
+ out:
+@@ -3151,10 +3149,9 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
+  *     in-flight one (whose recovery will reinitialize the device
+  *     regardless of the dropped trigger's variant).
+  *
+- * The bit is cleared only by .remove() / re-probe via fresh devm
+- * allocation, which is the intended one-shot semantics: a reset
+- * tears down and re-probes 'data', so there is no "in-flight"
+- * reset to follow up after device_reprobe() succeeds.
++ * A successful reset clears the bit through .remove() / re-probe via
++ * fresh devm allocation. A failed FLR clears it in reset_work so a
++ * later request can retry; there is no in-flight reset after failure.
+  */
+ static void btintel_pcie_request_reset(struct btintel_pcie_data *data,
+ 				       enum btintel_pcie_reset_type type)
+-- 
+2.34.1
+

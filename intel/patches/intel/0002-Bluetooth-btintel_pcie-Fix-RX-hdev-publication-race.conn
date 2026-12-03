@@ -1,0 +1,94 @@
+From dcb7ede0c75e70a9185ad8d35e514a2ff81d5a7d Mon Sep 17 00:00:00 2001
+From: Kiran K <kiran.k@intel.com>
+Date: Tue, 24 Nov 2026 06:29:39 +0530
+Subject: [PATCH 2/2] Bluetooth: btintel_pcie: Fix RX hdev publication race
+
+hci_register_dev() queues hci_power_on without waiting for hdev->setup(), so setup can run before btintel_pcie_setup_hdev() returns and publishes data->hdev. Publish data->hdev at the start of hdev->setup(), when the hdev is fully registered, so the command/event exchange finds it. Publishing before registration would expose a partially initialised hdev to RX and the dump workers.
+
+Drop received frames when data->hdev is unavailable to avoid NULL dereferences.
+
+Fixes: 6e65a09f9275 ("Bluetooth: btintel_pcie: Add *setup* function to download firmware")
+
+Link: https://lore.kernel.org/all/20261124005939.2981368-1-kiran.k@intel.com/
+Signed-off-by: Saranya Gopal <saranya.gopal@intel.com>
+---
+ drivers/bluetooth/btintel_pcie.c | 33 +++++++++++++++++++++++---------
+ 1 file changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/bluetooth/btintel_pcie.c b/drivers/bluetooth/btintel_pcie.c
+index 55a40dcf0d9b..971aa39cd39b 100644
+--- a/drivers/bluetooth/btintel_pcie.c
++++ b/drivers/bluetooth/btintel_pcie.c
+@@ -385,7 +385,10 @@ static int btintel_pcie_send_sync(struct btintel_pcie_data *data,
+ 	u16 tfd_index;
+ 	u32 old_ctxt;
+ 	bool wait_on_alive = false;
+-	struct hci_dev *hdev = data->hdev;
++	struct hci_dev *hdev = READ_ONCE(data->hdev);
++
++	if (!hdev)
++		return -ENODEV;
+ 
+ 	struct txq *txq = &data->txq;
+ 
+@@ -1516,7 +1519,15 @@ static int btintel_pcie_recv_frame(struct btintel_pcie_data *data,
+ 	u32 plen;
+ 	u32 pcie_pkt_type;
+ 	void *pdata;
+-	struct hci_dev *hdev = data->hdev;
++	struct hci_dev *hdev = READ_ONCE(data->hdev);
++
++	/* RX can start before hdev is published (see btintel_pcie_setup()).
++	 * No command can be pending yet, so drop the frame.
++	 */
++	if (!hdev) {
++		kfree_skb(skb);
++		return -ENODEV;
++	}
+ 
+ 	spin_lock(&data->hci_rx_lock);
+ 
+@@ -1859,10 +1870,11 @@ static void btintel_pcie_coredump_worker(struct work_struct *work)
+ 	struct btintel_pcie_data *data = container_of(work,
+ 					struct btintel_pcie_data, coredump_work);
+ 
+-	/* hdev is NULL until setup_hdev() succeeds, and is cleared on
++	/* hdev is NULL until it is registered and published by
++	 * btintel_pcie_setup() or btintel_pcie_setup_hdev(), and is cleared on
+ 	 * teardown after disable_work_sync() drains us; bail in that case.
+ 	 */
+-	if (!data->hdev)
++	if (!READ_ONCE(data->hdev))
+ 		goto out;
+ 
+ 	btintel_pcie_dump_traces(data->hdev);
+@@ -2839,6 +2851,12 @@ static int btintel_pcie_setup(struct hci_dev *hdev)
+ 	int err, fw_dl_retry = 0;
+ 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
+ 
++	/* hci_register_dev() only queues setup(), so it can run before
++	 * setup_hdev() returns. hdev is registered by now; publish it so RX
++	 * and the dump workers can use it.
++	 */
++	WRITE_ONCE(data->hdev, hdev);
++
+ 	while ((err = btintel_pcie_setup_internal(hdev)) && fw_dl_retry++ < 1) {
+ 		bt_dev_err(hdev, "Firmware download retry count: %d",
+ 			   fw_dl_retry);
+@@ -3348,11 +3366,8 @@ static int btintel_pcie_setup_hdev(struct btintel_pcie_data *data)
+ 		return err;
+ 	}
+ 
+-	/* Publish hdev only after successful registration; the coredump
+-	 * worker bails on !data->hdev, so it never observes a half-set-up
+-	 * device.
+-	 */
+-	data->hdev = hdev;
++	/* Idempotent: setup() may already have published hdev. */
++	WRITE_ONCE(data->hdev, hdev);
+ 	data->dmp_hdr.driver_name = KBUILD_MODNAME;
+ 	return 0;
+ }
+-- 
+2.34.1
+
